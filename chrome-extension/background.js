@@ -10,7 +10,8 @@ const DEFAULT_CONFIG = {
   extraReadOnlyBins: "",         // Comma-separated extra read-only commands
   transferMode: "auto_attach",   // "auto_attach" | "always_attach" | "text_only"
   bundleMode: "single_bundle",   // "single_bundle" | "per_file"
-  attachThresholdChars: 4000     // Cmd/diff chars threshold to auto-upgrade to attachment
+  attachThresholdChars: 4000,    // Cmd/diff chars threshold to auto-upgrade to attachment
+  domShieldEnabled: true         // Shield streaming code blocks & virtualize older chat turns
 };
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -29,7 +30,8 @@ async function getConfig() {
     "extraReadOnlyBins",
     "transferMode",
     "bundleMode",
-    "attachThresholdChars"
+    "attachThresholdChars",
+    "domShieldEnabled"
   ]);
   const parsedMax = Number(stored.maxAutoSteps);
   const parsedThreshold = Number(stored.attachThresholdChars);
@@ -47,7 +49,9 @@ async function getConfig() {
     attachThresholdChars:
       Number.isInteger(parsedThreshold) && parsedThreshold >= 500 && parsedThreshold <= 50000
         ? parsedThreshold
-        : DEFAULT_CONFIG.attachThresholdChars
+        : DEFAULT_CONFIG.attachThresholdChars,
+    domShieldEnabled:
+      stored.domShieldEnabled !== undefined ? Boolean(stored.domShieldEnabled) : DEFAULT_CONFIG.domShieldEnabled
   };
 }
 
@@ -142,6 +146,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           const n = parseInt(String(message.attachThresholdChars), 10);
           attachThresholdChars = Number.isNaN(n) ? DEFAULT_CONFIG.attachThresholdChars : Math.max(500, Math.min(50000, n));
         }
+        const domShieldEnabled =
+          message.domShieldEnabled !== undefined ? Boolean(message.domShieldEnabled) : current.domShieldEnabled;
 
         assertLocalEndpoint(endpoint);
         await chrome.storage.local.set({
@@ -153,7 +159,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           extraReadOnlyBins,
           transferMode,
           bundleMode,
-          attachThresholdChars
+          attachThresholdChars,
+          domShieldEnabled
         });
         sendResponse({ ok: true });
         return;

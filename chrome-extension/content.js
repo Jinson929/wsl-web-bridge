@@ -1,6 +1,7 @@
-// WSL Web Bridge - Content Script (v3.1.0)
+// WSL Web Bridge - Content Script (v3.2.0)
 // Features:
 // - Dual-channel delivery: virtual file attachments for source code / large outputs, inline text for short commands
+// - Streaming DOM shield + auto-folding for heavy write/patch/diff blocks + history turn virtualization
 // - Server-side line-range /api/read (with client-side fallback for older bridges)
 // - One-click Undo Snapshot button on /api/write and /api/patch cards
 // - Multi-card accumulation & sequential batch execution bar
@@ -8,14 +9,23 @@
 
 (() => {
   const PROCESSED_ATTR = "data-wslb-bound";
+  const STREAM_SHIELD_ATTR = "data-wslb-stream-shield";
+  const USER_EXPANDED_ATTR = "data-wslb-user-expanded";
   const MAX_CHAT_INSERT_CHARS = 24000;
   const MAX_PER_FILE_CHARS = 8000;
   const MAX_ATTACH_BUNDLE_CHARS = 512 * 1024;
+  const MAX_CARD_PREVIEW_LINES = 45;
+  const MAX_CARD_PREVIEW_CHARS = 4000;
+  const KEEP_RECENT_TURNS = 4;
   let consecutiveAutoSteps = 0;
   let autoLoopPaused = false;
   let sawLiveStream = false;
   let autoArmedForNextScan = false;
+  let hasCompletedInitialScan = false;
+  let streamWatchTimer = null;
   let chatDeliveryQueue = Promise.resolve();
+  const activeStreamShields = new Set();
+  const foldableCardEntries = new Set();
   let cachedConfig = {
     autoMode: "l2_readonly",
     autoSendAfterManual: true,
@@ -23,7 +33,8 @@
     extraReadOnlyBins: "",
     transferMode: "auto_attach",
     bundleMode: "single_bundle",
-    attachThresholdChars: 4000
+    attachThresholdChars: 4000,
+    domShieldEnabled: true
   };
 
   const cardExecutors = new WeakMap();
@@ -1143,6 +1154,46 @@
     insertBtn.textContent = "回填结果到输入框";
     insertBtn.style.display = "none";
 
+    const codeTextLen = (preEl.textContent || "").length;
+    const codeLineCount = (preEl.textContent || "").split(/\r?\n/).length;
+    const isHeavyBlock = action.kind === "write" || action.kind === "patch" || codeLineCount > 18;
+    let toggleCodeBtn = null;
+
+    if (isHeavyBlock) {
+      toggleCodeBtn = document.createElement("button");
+      toggleCodeBtn.type = "button";
+      toggleCodeBtn.className = "wslb-btn wslb-btn-ghost";
+
+      const shouldFoldInitially =
+        cfg.domShieldEnabled !== false && preEl.getAttribute(USER_EXPANDED_ATTR) !== "1";
+      if (shouldFoldInitially) {
+        preEl.classList.add("wslb-shielded-pre");
+      } else {
+        preEl.classList.remove("wslb-shielded-pre");
+      }
+
+      const syncToggleLabel = () => {
+        const hidden = preEl.classList.contains("wslb-shielded-pre");
+        toggleCodeBtn.textContent = hidden
+          ? `展开源码 (${codeLineCount} 行)`
+          : "收起源码";
+      };
+      syncToggleLabel();
+
+      toggleCodeBtn.addEventListener("click", () => {
+        const nowHidden = preEl.classList.toggle("wslb-shielded-pre");
+        if (nowHidden) {
+          preEl.removeAttribute(USER_EXPANDED_ATTR);
+        } else {
+          preEl.setAttribute(USER_EXPANDED_ATTR, "1");
+        }
+        syncToggleLabel();
+      });
+
+      foldableCardEntries.add({ preEl, syncToggleLabel, codeTextLen });
+      actionsRow.appendChild(toggleCodeBtn);
+    }
+
     actionsRow.appendChild(runBtn);
     actionsRow.appendChild(undoBtn);
     actionsRow.appendChild(insertBtn);
@@ -1211,13 +1262,15 @@
             data.stdout ? `--- stdout ---\n${data.stdout}` : "",
             data.stderr ? `--- stderr ---\n${data.stderr}` : ""
           ].filter(Boolean).join("\n");
-          outputPre.textContent = combined;
+          outputPre.textContent = formatCardOutputPreview(combined);
           if (data.returncode !== 0) {
             outputPre.classList.add("wslb-output-error");
           }
         } else {
           const modeHint = data.matchMode === "tolerant-line" ? "[行级宽松匹配]\n" : "";
-          outputPre.textContent = modeHint + (data.diff ? data.diff : `已成功应用 (${data.path || data.mode})`);
+          outputPre.textContent = formatCardOutputPreview(
+            modeHint + (data.diff ? data.diff : `已成功应用 (${data.path || data.mode})`)
+          );
           if (data.undoId) {
             currentUndoId = data.undoId;
             undoBtn.style.display = "inline-flex";
@@ -1301,17 +1354,206 @@
     );
   }
 
+  function formatCardOutputPreview(rawText) {
+    const text = String(rawText || "");
+    const lines = text.split(/\r?\n/);
+    if (lines.length <= MAX_CARD_PREVIEW_LINES && text.length <= MAX_CARD_PREVIEW_CHARS) {
+      return text;
+    }
+    const clippedByLines = lines.slice(0, MAX_CARD_PREVIEW_LINES).join("\n");
+    const clipped =
+      clippedByLines.length > MAX_CARD_PREVIEW_CHARS
+        ? clippedByLines.slice(0, MAX_CARD_PREVIEW_CHARS)
+        : clippedByLines;
+    return `${clipped}\n... [预览已折叠，完整输出共 ${lines.length} 行 / ${formatByteSize(text.length)}]`;
+  }
+
   function getLatestAssistantContainer() {
     const candidates = document.querySelectorAll("model-response, .model-response, message-content");
     if (!candidates.length) return null;
     return candidates[candidates.length - 1];
   }
 
-  async function scanCodeBlocks() {
+  function getRecentAssistantContainers(limit = 2) {
+    const candidates = Array.from(document.querySelectorAll("model-response, .model-response, message-content"));
+    if (!candidates.length) return [];
+    return candidates.slice(-limit);
+  }
+
+  function updateHistoryVirtualization(enabled) {
+    const turns = Array.from(document.querySelectorAll("model-response, user-query, ms-chat-turn"));
+    if (!turns.length) return;
+    const cutoff = Math.max(0, turns.length - KEEP_RECENT_TURNS);
+    turns.forEach((turn, idx) => {
+      if (enabled && idx < cutoff) {
+        turn.classList.add("wslb-virtual-turn");
+      } else {
+        turn.classList.remove("wslb-virtual-turn");
+      }
+    });
+  }
+
+  function applyDomShieldState(enabled) {
+    updateHistoryVirtualization(enabled);
+    for (const entry of Array.from(foldableCardEntries)) {
+      if (!document.body.contains(entry.preEl)) {
+        foldableCardEntries.delete(entry);
+        continue;
+      }
+      if (!enabled) {
+        entry.preEl.classList.remove("wslb-shielded-pre");
+      } else if (entry.preEl.getAttribute(USER_EXPANDED_ATTR) !== "1") {
+        entry.preEl.classList.add("wslb-shielded-pre");
+      }
+      entry.syncToggleLabel();
+    }
+    if (!enabled) {
+      clearAllStreamShields(true);
+    }
+  }
+
+  function parseStreamingDirectiveHeader(rawText) {
+    const firstBreak = rawText.indexOf("\n");
+    const firstLine = (firstBreak >= 0 ? rawText.slice(0, firstBreak) : rawText).trim();
+    const writeMatch = firstLine.match(/^#\s*@wsl-write:\s*(.+)$/i);
+    if (writeMatch) {
+      return { kind: "write", badge: "流式写入", target: writeMatch[1].trim() };
+    }
+    const patchMatch = firstLine.match(/^#\s*@wsl-patch:\s*(.+)$/i);
+    if (patchMatch) {
+      return { kind: "patch", badge: "流式补丁", target: patchMatch[1].trim() };
+    }
+    if (/^#\s*@wsl-diff$/i.test(firstLine)) {
+      return { kind: "patch", badge: "流式 Diff", target: "多文件 Unified Diff" };
+    }
+    return null;
+  }
+
+  function updateStreamShieldsDuringStream() {
+    if (cachedConfig.domShieldEnabled === false) return;
+    const latest = getLatestAssistantContainer();
+    if (!latest) return;
+
+    const preNodes = latest.querySelectorAll("pre");
+    for (const preEl of preNodes) {
+      if (preEl.hasAttribute(PROCESSED_ATTR) || preEl.classList.contains("wslb-output")) continue;
+      if (isExcludedContainer(preEl)) continue;
+
+      const text = preEl.textContent || "";
+      const header = parseStreamingDirectiveHeader(text);
+      if (!header) continue;
+
+      if (!preEl.hasAttribute(STREAM_SHIELD_ATTR)) {
+        preEl.setAttribute(STREAM_SHIELD_ATTR, "1");
+        if (preEl.getAttribute(USER_EXPANDED_ATTR) !== "1") {
+          preEl.classList.add("wslb-shielded-pre");
+        }
+
+        const shield = document.createElement("div");
+        shield.className = "wslb-stream-shield";
+
+        const meta = document.createElement("div");
+        meta.className = "wslb-meta";
+
+        const dot = document.createElement("span");
+        dot.className = "wslb-stream-dot";
+
+        const badge = document.createElement("span");
+        badge.className = `wslb-badge wslb-badge-${header.kind}`;
+        badge.textContent = header.badge;
+
+        const targetEl = document.createElement("span");
+        targetEl.className = "wslb-summary";
+        targetEl.textContent = header.target;
+        targetEl.title = header.target;
+
+        meta.appendChild(dot);
+        meta.appendChild(badge);
+        meta.appendChild(targetEl);
+
+        const right = document.createElement("div");
+        right.className = "wslb-actions";
+
+        const statsEl = document.createElement("span");
+        statsEl.className = "wslb-stream-stats";
+
+        const peekBtn = document.createElement("button");
+        peekBtn.type = "button";
+        peekBtn.className = "wslb-btn wslb-btn-ghost";
+        peekBtn.textContent = "展开源码";
+        peekBtn.addEventListener("click", () => {
+          const nowHidden = preEl.classList.toggle("wslb-shielded-pre");
+          if (nowHidden) {
+            preEl.removeAttribute(USER_EXPANDED_ATTR);
+            peekBtn.textContent = "展开源码";
+          } else {
+            preEl.setAttribute(USER_EXPANDED_ATTR, "1");
+            peekBtn.textContent = "收起源码";
+          }
+        });
+
+        right.appendChild(statsEl);
+        right.appendChild(peekBtn);
+        shield.appendChild(meta);
+        shield.appendChild(right);
+        preEl.insertAdjacentElement("afterend", shield);
+
+        activeStreamShields.add({ preEl, shield, targetEl, statsEl });
+      }
+    }
+
+    for (const entry of Array.from(activeStreamShields)) {
+      if (!document.body.contains(entry.preEl)) {
+        entry.shield.remove();
+        activeStreamShields.delete(entry);
+        continue;
+      }
+      const text = entry.preEl.textContent || "";
+      const header = parseStreamingDirectiveHeader(text);
+      if (header && header.target) {
+        entry.targetEl.textContent = header.target;
+        entry.targetEl.title = header.target;
+      }
+      const lines = text.split(/\r?\n/).length;
+      entry.statsEl.textContent = `已接收 ${lines} 行 · ${formatByteSize(text.length)}`;
+    }
+  }
+
+  function clearAllStreamShields(unhidePre = false) {
+    for (const entry of Array.from(activeStreamShields)) {
+      entry.shield.remove();
+      entry.preEl.removeAttribute(STREAM_SHIELD_ATTR);
+      if (unhidePre) {
+        entry.preEl.classList.remove("wslb-shielded-pre");
+      }
+      activeStreamShields.delete(entry);
+    }
+  }
+
+  function ensureStreamWatcher() {
+    if (streamWatchTimer) return;
+    streamWatchTimer = setInterval(() => {
+      if (isAssistantStreaming()) {
+        sawLiveStream = true;
+        updateStreamShieldsDuringStream();
+        return;
+      }
+      clearInterval(streamWatchTimer);
+      streamWatchTimer = null;
+      if (scanTimer) clearTimeout(scanTimer);
+      scanTimer = setTimeout(() => {
+        scanCodeBlocks({ fullScan: false });
+      }, 350);
+    }, 250);
+  }
+
+  async function scanCodeBlocks({ fullScan = false } = {}) {
     ensureFloatingPill();
     const streaming = isAssistantStreaming();
     if (streaming) {
       sawLiveStream = true;
+      updateStreamShieldsDuringStream();
+      ensureStreamWatcher();
       return;
     }
 
@@ -1320,12 +1562,32 @@
       autoArmedForNextScan = true;
     }
 
+    clearAllStreamShields(false);
+
     const cfg = await getConfig();
     const latestContainer = getLatestAssistantContainer();
     const shouldAutoThisScan = autoArmedForNextScan;
     autoArmedForNextScan = false;
 
-    const codeNodes = document.querySelectorAll("pre > code, pre");
+    updateHistoryVirtualization(cfg.domShieldEnabled !== false);
+
+    let codeNodes;
+    if (fullScan || !hasCompletedInitialScan) {
+      codeNodes = document.querySelectorAll("pre > code, pre");
+      hasCompletedInitialScan = true;
+    } else {
+      const recentContainers = getRecentAssistantContainers(2);
+      if (recentContainers.length > 0) {
+        const collected = [];
+        for (const container of recentContainers) {
+          collected.push(...container.querySelectorAll("pre > code, pre"));
+        }
+        codeNodes = collected;
+      } else {
+        codeNodes = document.querySelectorAll("pre > code, pre");
+      }
+    }
+
     let autoTriggeredCount = 0;
 
     for (const node of codeNodes) {
@@ -1336,7 +1598,11 @@
 
       const text = node.textContent || "";
       const action = parseActionFromCodeBlock(text, cfg.extraReadOnlyBins);
-      if (!action) continue;
+      if (!action) {
+        // If streaming shielded a malformed block, restore visibility
+        preEl.classList.remove("wslb-shielded-pre");
+        continue;
+      }
 
       preEl.setAttribute(PROCESSED_ATTR, "1");
 
@@ -1349,16 +1615,31 @@
     }
   }
 
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== "local") return;
+      if (changes.domShieldEnabled) {
+        cachedConfig.domShieldEnabled = Boolean(changes.domShieldEnabled.newValue);
+        applyDomShieldState(cachedConfig.domShieldEnabled);
+      }
+      if (changes.autoMode) {
+        cachedConfig.autoMode = changes.autoMode.newValue === "manual" ? "manual" : "l2_readonly";
+        refreshFloatingPill();
+      }
+    });
+  }
+
   let scanTimer = null;
   const observer = new MutationObserver(() => {
     if (isAssistantStreaming()) {
       sawLiveStream = true;
+      ensureStreamWatcher();
       return;
     }
     if (scanTimer) clearTimeout(scanTimer);
-    scanTimer = setTimeout(() => { scanCodeBlocks(); }, 750);
+    scanTimer = setTimeout(() => { scanCodeBlocks({ fullScan: false }); }, 650);
   });
 
-  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-  setTimeout(() => { scanCodeBlocks(); }, 1000);
+  observer.observe(document.body, { childList: true, subtree: true });
+  setTimeout(() => { scanCodeBlocks({ fullScan: true }); }, 1000);
 })();

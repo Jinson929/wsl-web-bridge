@@ -8,6 +8,7 @@ const extraReadOnlyInput = document.getElementById("extraReadOnlyInput");
 const transferModeSelect = document.getElementById("transferModeSelect");
 const bundleModeSelect = document.getElementById("bundleModeSelect");
 const attachThresholdInput = document.getElementById("attachThresholdInput");
+const domShieldCb = document.getElementById("domShieldCb");
 const autoSendManualCb = document.getElementById("autoSendManualCb");
 const connectBtn = document.getElementById("connectBtn");
 const toggleConfigBtn = document.getElementById("toggleConfigBtn");
@@ -380,6 +381,7 @@ async function saveCurrentSettings(reconnect = false) {
       transferMode: transferModeSelect.value,
       bundleMode: bundleModeSelect.value,
       attachThresholdChars: attachThresholdInput.value,
+      domShieldEnabled: domShieldCb.checked,
       autoSendAfterManual: autoSendManualCb.checked
     });
     if (reconnect) {
@@ -406,6 +408,7 @@ extraReadOnlyInput.addEventListener("change", () => saveCurrentSettings(false));
 transferModeSelect.addEventListener("change", () => saveCurrentSettings(false));
 bundleModeSelect.addEventListener("change", () => saveCurrentSettings(false));
 attachThresholdInput.addEventListener("change", () => saveCurrentSettings(false));
+domShieldCb.addEventListener("change", () => saveCurrentSettings(false));
 
 refreshTreeBtn.addEventListener("click", loadWorkspace);
 
@@ -597,6 +600,7 @@ injectFilesBtn.addEventListener("click", async () => {
     transferModeSelect.value = res.config.transferMode || "auto_attach";
     bundleModeSelect.value = res.config.bundleMode || "single_bundle";
     attachThresholdInput.value = String(res.config.attachThresholdChars ?? 4000);
+    domShieldCb.checked = res.config.domShieldEnabled !== false;
     autoSendManualCb.checked = res.config.autoSendAfterManual !== false;
     if (res.config.token) {
       await loadWorkspace();
